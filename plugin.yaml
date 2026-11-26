@@ -1,7 +1,8 @@
 name: smart-automation
-version: 0.1.0
+version: 0.1.1
 requires_hermes: ">=0.22.0"
-description: "Visual, dependency-aware orchestration timeline on top of Hermes cron. Manual chain-runner: jobs advance only via explicit orchestrator_trigger_chain after verified success. Read-only Desktop timeline; all mutations go through agent tools so approvals fire."
+manifest_version: 2
+description: "Dependency-aware orchestration metadata for Hermes cron. Manual chain-runner: jobs advance only via explicit orchestrator_trigger_chain after verified success. Read-only Desktop status pane; the agent tools only edit this plugin's own chain metadata in its local SQLite DB and never change Hermes core state."
 author: Rama (Loopii)
 provides_tools:
   - orchestrator_create
@@ -11,3 +12,8 @@ provides_tools:
 provides_hooks:
   - post_tool_call
   - on_session_start
+config_schema:
+  ics_path:
+    type: string
+    required: false
+    description: "Absolute path to a local .ics calendar file (must end in .ics) used for the free-slot check. Set via plugins.entries.smart-automation.settings.ics_path. The model cannot supply a calendar path at call time."

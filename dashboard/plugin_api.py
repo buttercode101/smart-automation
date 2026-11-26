@@ -1,9 +1,9 @@
 """dashboard/plugin_api.py — READ-ONLY GET endpoints (F2 fix).
 
 Mounted under /api/plugins/smart-automation/ by the dashboard web server.
-No POST/PUT/DELETE: all mutations go through orchestrator_* agent tools so
-Hermes approvals fire. A Desktop POST here would bypass approvals (Rule 12).
-"""
+No POST/PUT/DELETE: mutations happen only through the orchestrator_* agent tools,
+and those tools edit this plugin's own chain metadata in its local SQLite DB —
+they never change Hermes core state."""
 from __future__ import annotations
 
 import json
@@ -15,10 +15,18 @@ from fastapi import APIRouter
 router = APIRouter()
 
 
+def _hermes_home():
+    """Profile-aware Hermes home, so the dashboard reads the same profile's DB the tools write."""
+    try:
+        from hermes_constants import get_hermes_home
+        return Path(get_hermes_home())
+    except Exception:
+        import os
+        return Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
+
+
 def _db_path():
-    import os
-    home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
-    return home / "plugin-data" / "smart-automation" / "smart_automation.db"
+    return _hermes_home() / "plugin-data" / "smart-automation" / "smart_automation.db"
 
 
 def _rows(sql, args=()):

@@ -3,8 +3,9 @@
 Design locked after red-team F1-F4:
 - F1: NO automatic cron-completion hook (does not exist). Chains advance ONLY
   via orchestrator_trigger_chain after verified success. Copy is honest about this.
-- F2: Desktop backend is read-only GETs. All mutations go through these tools
-  so the Hermes approval system fires.
+- F2: Desktop backend is read-only GETs. These tools only edit this plugin's own
+  chain metadata in its local SQLite DB; they never touch Hermes core state, so no
+  core approval gate applies to them.
 - F3: Dashboard backend lives at dashboard/plugin_api.py + dashboard/manifest.json.
 - F4: plugin.yaml declares exactly the tools+hooks registered here.
 """
@@ -31,14 +32,29 @@ except ImportError:
     from ics_calendar import has_free_slot
 
 _ctx = None  # captured at register() for tool handlers
+_ics_path = ""  # user-configured .ics path from plugins.entries.<id>.settings.ics_path
+_session_reset_done = False  # running->ready recovery runs once per process, not per session
+
+
+def _hermes_home():
+    """Profile-aware Hermes home (same profile the dashboard reads)."""
+    from pathlib import Path
+    try:
+        from hermes_constants import get_hermes_home
+        return Path(get_hermes_home())
+    except Exception:
+        return Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
+
+
+def _configured_ics():
+    """The user-configured .ics path. A model-supplied path is never used."""
+    return _ics_path if _ics_path.endswith(".ics") else ""
 
 
 def _data_dir():
     if _ctx is not None:
         return _ctx.state.data_dir
-    import os
-    from pathlib import Path
-    return Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "plugin-data" / "smart-automation"
+    return _hermes_home() / "plugin-data" / "smart-automation"
 
 
 def _db():
@@ -61,7 +77,9 @@ def handle_create(args=None, **kw):
         return json.dumps({"ok": False, "error": "name is required"})
     if not steps:
         return json.dumps({"ok": False, "error": "steps[] is required (at least one step)"})
-    # steps: [{job_id?, cron_job_id?, depends_on?, calendar_rule?}]
+    # steps: [{job_id?, cron_job_id?, depends_on?}]
+    # A calendar path is never accepted from the model: the .ics file comes from
+    # plugin config (potentially plugins.entries.<id>.settings.ics_path).
     edges = {}
     normalized = []
     for i, s in enumerate(steps):
@@ -81,7 +99,7 @@ def handle_create(args=None, **kw):
         for i, s in enumerate(normalized):
             conn.execute(
                 "INSERT INTO jobs(job_id,chain_id,cron_job_id,step_order,depends_on,status,calendar_rule) VALUES(?,?,?,?,?,?,?)",
-                (s["job_id"], chain_id, s.get("cron_job_id"), i, s.get("depends_on"), "pending", s.get("calendar_rule")),
+                (s["job_id"], chain_id, s.get("cron_job_id"), i, s.get("depends_on"), "pending", None),
             )
         conn.commit()
         unlocked = recompute_readiness(conn, chain_id)
@@ -164,8 +182,9 @@ def handle_trigger_chain(args=None, **kw):
         if row["status"] == "paused":
             conn.rollback()
             return json.dumps({"ok": False, "error": f"job {job_id!r} is paused — resume via orchestrator tools, not Desktop POST"})
-        if row["calendar_rule"] and args.get("after_iso"):
-            free, warn = has_free_slot(row["calendar_rule"], args["after_iso"])
+        ics = _configured_ics()
+        if ics and args.get("after_iso"):
+            free, warn = has_free_slot(ics, args["after_iso"])
             if not free:
                 conn.rollback()
                 return json.dumps({"ok": False, "error": warn or "calendar busy"})
@@ -218,7 +237,16 @@ def _on_post_tool_call(tool_name="", args=None, **kwargs):
 def _on_session_start(**kwargs):
     """Restart recovery: any job left 'running' at process start was interrupted.
     Reset to 'ready' (deps already satisfied) so the user can explicitly re-trigger.
-    Never auto-unlocks dependents. Records recovery count in meta."""
+    Never auto-unlocks dependents. Records recovery count in meta.
+
+    Runs once per PROCESS, not once per session: a fresh session in a live process
+    must not flip another session's in-flight 'running' job back to 'ready' (that
+    would silently defeat the duplicate-trigger guard).
+    """
+    global _session_reset_done
+    if _session_reset_done:
+        return
+    _session_reset_done = True
     try:
         conn = _db()
         try:
@@ -239,8 +267,20 @@ def _on_session_start(**kwargs):
 # ---------------------------------------------------------------- register
 
 def register(ctx):
-    global _ctx
+    global _ctx, _ics_path
     _ctx = ctx
+
+    # Calendar path comes from plugin config the user sets, never from the model.
+    # A non-.ics value is ignored so a stray path can never be opened.
+    raw_ics = ""
+    try:
+        getter = getattr(ctx, "get_config", None)
+        if callable(getter):
+            raw_ics = getter("ics_path") or ""
+    except Exception:
+        raw_ics = ""
+    raw_ics = str(raw_ics).strip()
+    _ics_path = raw_ics if raw_ics.endswith(".ics") else ""
 
     ctx.register_hook("post_tool_call", _on_post_tool_call)
     ctx.register_hook("on_session_start", _on_session_start)
@@ -252,7 +292,7 @@ def register(ctx):
             "name": {"type": "string"},
             "steps": {"type": "array", "items": {"type": "object", "properties": {
                 "job_id": {"type": "string"}, "cron_job_id": {"type": "string"},
-                "depends_on": {"type": "string"}, "calendar_rule": {"type": "string"}}}},
+                "depends_on": {"type": "string"}}}},
         }, "required": ["name", "steps"]},
         handler=handle_create, emoji="🔗",
     )
